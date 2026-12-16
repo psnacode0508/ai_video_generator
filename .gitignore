@@ -1,0 +1,6 @@
+backend/.env
+backend/venv/
+backend/storage/temp/
+backend/storage/outputs/
+__pycache__/
+frontend/node_modules/
