@@ -7,6 +7,7 @@ import {
   Pencil,
   Play,
   RefreshCw,
+  Trash2,
   X,
 } from "lucide-react";
 import { resolveOutputUrl } from "../api";
@@ -36,12 +37,16 @@ export function VideoGallery({
   onRefresh,
   onSelectVideo,
   onRenameVideo,
+  onDeleteVideo,
 }) {
   const [editingFilename, setEditingFilename] = useState(null);
   const [draftName, setDraftName] = useState("");
   const [renamingFilename, setRenamingFilename] = useState(null);
+  const [confirmDeleteFilename, setConfirmDeleteFilename] = useState(null);
+  const [deletingFilename, setDeletingFilename] = useState(null);
 
   const startEditing = (filename) => {
+    setConfirmDeleteFilename(null);
     setEditingFilename(filename);
     setDraftName(filename.replace(/\.mp4$/i, ""));
   };
@@ -49,6 +54,15 @@ export function VideoGallery({
   const cancelEditing = () => {
     setEditingFilename(null);
     setDraftName("");
+  };
+
+  const startDeleteConfirm = (filename) => {
+    cancelEditing();
+    setConfirmDeleteFilename(filename);
+  };
+
+  const cancelDeleteConfirm = () => {
+    setConfirmDeleteFilename(null);
   };
 
   const submitRename = async (oldFilename) => {
@@ -63,6 +77,19 @@ export function VideoGallery({
       }
     } finally {
       setRenamingFilename(null);
+    }
+  };
+
+  const submitDelete = async (filename) => {
+    if (!onDeleteVideo) return;
+    setDeletingFilename(filename);
+    try {
+      const ok = await onDeleteVideo(filename);
+      if (ok) {
+        setConfirmDeleteFilename(null);
+      }
+    } finally {
+      setDeletingFilename(null);
     }
   };
 
@@ -103,14 +130,18 @@ export function VideoGallery({
             const isActive = activeVideoUrl === fullUrl;
             const isEditing = editingFilename === video.filename;
             const isRenaming = renamingFilename === video.filename;
+            const isConfirmingDelete = confirmDeleteFilename === video.filename;
+            const isDeleting = deletingFilename === video.filename;
 
             return (
               <li
                 key={video.filename}
                 className={`rounded-xl border p-3 transition ${
-                  isActive
-                    ? "border-indigo-500/60 bg-indigo-50 dark:bg-indigo-500/10"
-                    : "border-slate-200 bg-slate-50/70 hover:border-slate-300 dark:border-zinc-800 dark:bg-zinc-950/60 dark:hover:border-zinc-700"
+                  isConfirmingDelete
+                    ? "border-rose-500/50 bg-rose-50/70 dark:bg-rose-500/10"
+                    : isActive
+                      ? "border-indigo-500/60 bg-indigo-50 dark:bg-indigo-500/10"
+                      : "border-slate-200 bg-slate-50/70 hover:border-slate-300 dark:border-zinc-800 dark:bg-zinc-950/60 dark:hover:border-zinc-700"
                 }`}
               >
                 {isEditing ? (
@@ -158,12 +189,43 @@ export function VideoGallery({
                       <X className="h-3.5 w-3.5" />
                     </button>
                   </form>
+                ) : isConfirmingDelete ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="min-w-0 flex-1 truncate text-xs font-medium text-rose-800 dark:text-rose-200">
+                      Delete <span className="font-semibold">{video.filename}</span>?
+                    </p>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => submitDelete(video.filename)}
+                        disabled={isDeleting}
+                        className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500 disabled:opacity-50"
+                      >
+                        {isDeleting ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                        {isDeleting ? "Deleting..." : "Delete"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={cancelDeleteConfirm}
+                        disabled={isDeleting}
+                        title="Cancel delete"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-white"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
                 ) : (
                   <div className="flex items-center justify-between gap-2">
                     <button
                       type="button"
                       onClick={() => onSelectVideo(video)}
-                      className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                      disabled={isDeleting}
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left disabled:opacity-50"
                     >
                       <span
                         className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
@@ -191,8 +253,9 @@ export function VideoGallery({
                       <button
                         type="button"
                         onClick={() => startEditing(video.filename)}
+                        disabled={isDeleting}
                         title={`Rename ${video.filename}`}
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-white"
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-white"
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
@@ -206,6 +269,15 @@ export function VideoGallery({
                       >
                         <Download className="h-3.5 w-3.5" />
                       </a>
+                      <button
+                        type="button"
+                        onClick={() => startDeleteConfirm(video.filename)}
+                        disabled={isDeleting}
+                        title={`Delete ${video.filename}`}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-300 dark:hover:border-rose-500/40 dark:hover:bg-rose-500/15 dark:hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   </div>
                 )}

@@ -327,6 +327,19 @@ def rename_user_video(old_filename: str, new_filename: str, owner_id: int) -> bo
         return cursor.rowcount > 0
 
 
+def delete_user_video(filename: str, owner_id: int) -> bool:
+    """Delete a video record owned by owner_id inside a transaction."""
+    with _get_connection() as conn:
+        cursor = conn.execute(
+            """
+            DELETE FROM videos
+            WHERE filename = ? AND owner_id = ?
+            """,
+            (filename, owner_id),
+        )
+        return cursor.rowcount > 0
+
+
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
 ) -> dict:

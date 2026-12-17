@@ -201,3 +201,11 @@ export async function renameVideo(filename, newName) {
     }),
   });
 }
+
+export async function deleteVideo(filename, token) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  return requestJson(`/api/videos/${encodeURIComponent(filename)}`, {
+    method: "DELETE",
+    headers,
+  });
+}

@@ -24,6 +24,7 @@ from services.auth import (  # noqa: E402
     authenticate_user,
     create_access_token,
     create_user,
+    delete_user_video,
     get_current_user,
     get_video_for_owner,
     init_db,
@@ -120,6 +121,13 @@ class RenameVideoResponse(BaseModel):
 
     filename: str
     url: str
+
+
+class DeleteVideoResponse(BaseModel):
+    """Response body after deleting a compiled MP4 video."""
+
+    filename: str
+    deleted: bool = True
 
 
 class VideoItem(BaseModel):
@@ -277,8 +285,8 @@ def _resolve_unique_output_path(stem: str) -> Path:
         counter += 1
 
 
-def _resolve_existing_output_file(filename: str) -> Path:
-    """Safely resolve an existing .mp4 file inside OUTPUTS_DIR."""
+def _validate_safe_mp4_filename(filename: str) -> str:
+    """Validate that filename is a safe single-segment .mp4 filename."""
     if (
         not filename
         or "/" in filename
@@ -288,9 +296,15 @@ def _resolve_existing_output_file(filename: str) -> Path:
         or not filename.lower().endswith(".mp4")
     ):
         raise HTTPException(status_code=400, detail="Invalid video filename.")
+    return filename
+
+
+def _resolve_existing_output_file(filename: str) -> Path:
+    """Safely resolve an existing .mp4 file inside OUTPUTS_DIR."""
+    safe_name = _validate_safe_mp4_filename(filename)
 
     outputs_root = OUTPUTS_DIR.resolve()
-    target = (OUTPUTS_DIR / filename).resolve()
+    target = (OUTPUTS_DIR / safe_name).resolve()
     if target.parent != outputs_root or not target.is_file():
         raise HTTPException(status_code=404, detail=f"Video '{filename}' not found.")
     return target
@@ -511,6 +525,49 @@ async def rename_video(
         filename=target_path.name,
         url=f"/outputs/{target_path.name}",
     )
+
+
+@app.delete("/api/videos/{filename}", response_model=DeleteVideoResponse)
+async def delete_video(
+    filename: str,
+    current_user: dict = Depends(get_current_user),
+) -> DeleteVideoResponse:
+    """Delete a video record owned by the current user and remove its MP4 file."""
+    _ensure_storage_dirs()
+    safe_name = _validate_safe_mp4_filename(filename)
+
+    outputs_root = OUTPUTS_DIR.resolve()
+    target_path = (OUTPUTS_DIR / safe_name).resolve()
+    if target_path.parent != outputs_root:
+        raise HTTPException(status_code=400, detail="Invalid video filename.")
+
+    deleted = await run_in_threadpool(
+        delete_user_video,
+        filename=safe_name,
+        owner_id=current_user["id"],
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Video '{filename}' not found.")
+
+    try:
+        if target_path.is_file():
+            target_path.unlink()
+    except FileNotFoundError:
+        pass
+    except PermissionError as exc:
+        logger.warning(
+            "Deleted database record for '%s', but could not remove file due to lock: %s",
+            safe_name,
+            exc,
+        )
+    except OSError as exc:
+        logger.warning(
+            "Deleted database record for '%s', but failed to remove file: %s",
+            safe_name,
+            exc,
+        )
+
+    return DeleteVideoResponse(filename=safe_name, deleted=True)
 
 
 @app.get("/api/videos", response_model=VideoListResponse)

@@ -19,6 +19,7 @@ import {
   API_BASE_URL,
   checkHealth,
   clearStoredToken,
+  deleteVideo,
   fetchCurrentUser,
   fetchVideos,
   generateStoryboard,
@@ -336,6 +337,32 @@ export default function App() {
       setErrorMessage(
         err instanceof Error ? err.message : "Failed to rename video."
       );
+      return false;
+    }
+  };
+
+  const handleDeleteVideo = async (filename) => {
+    setErrorMessage("");
+    try {
+      await deleteVideo(filename, getStoredToken());
+      setBackendStatus("online");
+
+      setVideos((prev) => prev.filter((video) => video.filename !== filename));
+      setActiveVideo((prev) => {
+        if (!prev) return prev;
+        const deletedUrl = resolveOutputUrl(`/outputs/${filename}`);
+        if (prev.filename === filename || prev.url === deletedUrl) {
+          return null;
+        }
+        return prev;
+      });
+      return true;
+    } catch (err) {
+      if (err?.status !== 401) {
+        setErrorMessage(
+          err instanceof Error ? err.message : "Failed to delete video."
+        );
+      }
       return false;
     }
   };
@@ -725,6 +752,7 @@ export default function App() {
                 onRefresh={handleRefreshGallery}
                 onSelectVideo={handleSelectGalleryVideo}
                 onRenameVideo={handleRenameVideo}
+                onDeleteVideo={handleDeleteVideo}
               />
             </div>
           </div>
