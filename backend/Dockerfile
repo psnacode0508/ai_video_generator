@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install ffmpeg for MoviePy audio/video compilation and clean apt cache
+# Install ffmpeg for MoviePy audio/video compilation and clean apt lists
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     && rm -rf /var/lib/apt/lists/*
@@ -15,9 +15,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --upgrade pip && pip install --no-cache-dir -r requirements.txt
 
-# Copy backend source and ensure runtime storage directories exist
-COPY . .
-RUN mkdir -p storage storage/outputs storage/temp storage/samples
+# Copy backend application files and ensure storage directories exist
+COPY main.py ./
+COPY services/ ./services/
+COPY storage/ ./storage/
+RUN mkdir -p /app/storage /app/storage/outputs /app/storage/temp
 
 EXPOSE 8000
 
