@@ -26,11 +26,13 @@ from services.auth import (  # noqa: E402
     create_user,
     delete_user_video,
     get_current_user,
+    get_security_question,
     get_video_for_owner,
     init_db,
     list_user_videos,
     record_video,
     rename_user_video,
+    reset_password_with_security_answer,
     video_filename_exists,
 )
 from services.media_gen import DEFAULT_VOICE, generate_scene_assets  # noqa: E402
@@ -152,10 +154,19 @@ class HealthResponse(BaseModel):
 
 
 class AuthRequest(BaseModel):
-    """Request body for user registration or login."""
+    """Request body for user login."""
 
     username: str
     password: str
+
+
+class RegisterRequest(BaseModel):
+    """Request body for user registration with a security question."""
+
+    username: str
+    password: str
+    security_question: str
+    security_answer: str
 
 
 class UserOut(BaseModel):
@@ -172,6 +183,27 @@ class AuthResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserOut
+
+
+class SecurityQuestionResponse(BaseModel):
+    """Response body returning a user's configured security question."""
+
+    username: str
+    security_question: str
+
+
+class ResetPasswordRequest(BaseModel):
+    """Request body for resetting a user's password via security answer."""
+
+    username: str
+    security_answer: str
+    new_password: str
+
+
+class ResetPasswordResponse(BaseModel):
+    """Response body confirming a successful password reset."""
+
+    message: str
 
 
 @asynccontextmanager
@@ -331,16 +363,32 @@ async def health_check() -> HealthResponse:
 
 
 @app.post("/api/auth/register", response_model=AuthResponse)
-async def register(request: AuthRequest) -> AuthResponse:
-    """Register a new user and return an access token."""
+async def register(request: RegisterRequest) -> AuthResponse:
+    """Register a new user with a security question and return an access token."""
     username = request.username.strip()
+    security_question = request.security_question.strip()
+    security_answer = request.security_answer.strip()
     if not username:
         raise HTTPException(status_code=400, detail="Username must be a non-empty string.")
     if not request.password:
         raise HTTPException(status_code=400, detail="Password must be a non-empty string.")
+    if not security_question:
+        raise HTTPException(
+            status_code=400, detail="Security question must be a non-empty string."
+        )
+    if not security_answer:
+        raise HTTPException(
+            status_code=400, detail="Security answer must be a non-empty string."
+        )
 
     try:
-        user = await run_in_threadpool(create_user, username=username, password=request.password)
+        user = await run_in_threadpool(
+            create_user,
+            username=username,
+            password=request.password,
+            security_question=security_question,
+            security_answer=security_answer,
+        )
     except UserAlreadyExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -369,6 +417,56 @@ async def login(request: AuthRequest) -> AuthResponse:
 async def get_me(current_user: dict = Depends(get_current_user)) -> UserOut:
     """Return the currently authenticated user."""
     return UserOut(**current_user)
+
+
+@app.get("/api/auth/security-question", response_model=SecurityQuestionResponse)
+async def security_question(username: str = "") -> SecurityQuestionResponse:
+    """Return the configured security question for a username."""
+    clean_username = username.strip()
+    if not clean_username:
+        raise HTTPException(status_code=400, detail="Username must be a non-empty string.")
+
+    question = await run_in_threadpool(get_security_question, username=clean_username)
+    if question is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No security question found for user '{clean_username}'.",
+        )
+
+    return SecurityQuestionResponse(
+        username=clean_username,
+        security_question=question,
+    )
+
+
+@app.post("/api/auth/reset-password", response_model=ResetPasswordResponse)
+async def reset_password(request: ResetPasswordRequest) -> ResetPasswordResponse:
+    """Reset a user's password after verifying their security question answer."""
+    username = request.username.strip()
+    security_answer = request.security_answer.strip()
+    if not username or not security_answer or not request.new_password:
+        raise HTTPException(
+            status_code=400,
+            detail="Username, security_answer, and new_password are required.",
+        )
+
+    if len(request.new_password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=400,
+            detail="Password must not exceed 72 bytes.",
+        )
+
+    updated, message = await run_in_threadpool(
+        reset_password_with_security_answer,
+        username=username,
+        security_answer=security_answer,
+        new_password=request.new_password,
+    )
+    if not updated:
+        status_code = 404 if "not found" in message.lower() else 400
+        raise HTTPException(status_code=status_code, detail=message)
+
+    return ResetPasswordResponse(message=message)
 
 
 @app.post("/api/storyboard", response_model=StoryboardResponse)

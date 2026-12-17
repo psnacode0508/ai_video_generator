@@ -128,11 +128,21 @@ export async function checkHealth() {
   return requestJson("/health", { method: "GET", skipAuth: true });
 }
 
-export async function registerUser({ username, password }) {
+export async function registerUser({
+  username,
+  password,
+  securityQuestion,
+  securityAnswer,
+}) {
   const data = await requestJson("/api/auth/register", {
     method: "POST",
     skipAuth: true,
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({
+      username,
+      password,
+      security_question: securityQuestion,
+      security_answer: securityAnswer,
+    }),
   });
   if (!data.access_token || !data.user) {
     throw new Error("Registration response is missing an access token or user profile.");
@@ -154,6 +164,32 @@ export async function loginUser({ username, password }) {
 
 export async function fetchCurrentUser() {
   return requestJson("/api/auth/me", { method: "GET" });
+}
+
+export async function fetchSecurityQuestion(username) {
+  return requestJson(
+    `/api/auth/security-question?username=${encodeURIComponent(username)}`,
+    {
+      method: "GET",
+      skipAuth: true,
+    }
+  );
+}
+
+export async function resetPasswordWithSecurity(
+  username,
+  securityAnswer,
+  newPassword
+) {
+  return requestJson("/api/auth/reset-password", {
+    method: "POST",
+    skipAuth: true,
+    body: JSON.stringify({
+      username,
+      security_answer: securityAnswer,
+      new_password: newPassword,
+    }),
+  });
 }
 
 export async function generateStoryboard({ topic, numScenes }) {

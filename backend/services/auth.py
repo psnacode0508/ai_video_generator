@@ -110,10 +110,21 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
+                security_question TEXT,
+                security_answer_hash TEXT,
                 created_at TEXT NOT NULL
             )
             """
         )
+        existing_user_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "security_question" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN security_question TEXT")
+        if "security_answer_hash" not in existing_user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN security_answer_hash TEXT")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS videos (
@@ -168,25 +179,54 @@ def decode_access_token(token: str) -> dict:
     return jwt.decode(token, _get_jwt_secret(), algorithms=[JWT_ALGORITHM])
 
 
-def create_user(username: str, password: str) -> dict:
+def _normalize_security_answer(answer: str) -> str:
+    """Normalize security answer consistently before hashing or verification."""
+    return answer.strip().lower()
+
+
+def create_user(
+    username: str,
+    password: str,
+    security_question: str,
+    security_answer: str,
+) -> dict:
     """Create a new user in SQLite and return the public user record."""
     clean_username = username.strip()
+    clean_question = security_question.strip()
+    normalized_answer = _normalize_security_answer(security_answer)
     if not clean_username:
         raise ValueError("Username must be a non-empty string.")
     if not password:
         raise ValueError("Password must be a non-empty string.")
+    if not clean_question:
+        raise ValueError("Security question must be a non-empty string.")
+    if not normalized_answer:
+        raise ValueError("Security answer must be a non-empty string.")
 
     password_hash = hash_password(password)
+    security_answer_hash = hash_password(normalized_answer)
     created_at = datetime.now(timezone.utc).isoformat()
 
     with _get_connection() as conn:
         try:
             cursor = conn.execute(
                 """
-                INSERT INTO users (username, password_hash, created_at)
-                VALUES (?, ?, ?)
+                INSERT INTO users (
+                    username,
+                    password_hash,
+                    security_question,
+                    security_answer_hash,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (clean_username, password_hash, created_at),
+                (
+                    clean_username,
+                    password_hash,
+                    clean_question,
+                    security_answer_hash,
+                    created_at,
+                ),
             )
         except sqlite3.IntegrityError as exc:
             raise UserAlreadyExistsError(
@@ -338,6 +378,76 @@ def delete_user_video(filename: str, owner_id: int) -> bool:
             (filename, owner_id),
         )
         return cursor.rowcount > 0
+
+
+def get_security_question(username: str) -> str | None:
+    """Return the configured security question for username, or None if unavailable."""
+    clean_username = username.strip()
+    if not clean_username:
+        return None
+
+    with _get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT security_question, security_answer_hash
+            FROM users
+            WHERE username = ?
+            """,
+            (clean_username,),
+        ).fetchone()
+
+    if row is None:
+        return None
+
+    question = (row["security_question"] or "").strip()
+    answer_hash = (row["security_answer_hash"] or "").strip()
+    if not question or not answer_hash:
+        return None
+
+    return question
+
+
+def reset_password_with_security_answer(
+    username: str,
+    security_answer: str,
+    new_password: str,
+) -> tuple[bool, str]:
+    """Verify the user's security answer and update their password hash."""
+    clean_username = username.strip()
+    normalized_answer = _normalize_security_answer(security_answer)
+    if not clean_username or not normalized_answer or not new_password:
+        return False, "Username, security answer, and new password are required."
+
+    try:
+        new_password_hash = hash_password(new_password)
+    except ValueError as exc:
+        return False, str(exc)
+
+    with _get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT id, security_question, security_answer_hash
+            FROM users
+            WHERE username = ?
+            """,
+            (clean_username,),
+        ).fetchone()
+        if row is None:
+            return False, f"User '{clean_username}' not found."
+
+        question = (row["security_question"] or "").strip()
+        answer_hash = (row["security_answer_hash"] or "").strip()
+        if not question or not answer_hash:
+            return False, "No security question is configured for this account."
+
+        if not verify_password(normalized_answer, answer_hash):
+            return False, "Incorrect security answer."
+
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (new_password_hash, int(row["id"])),
+        )
+        return True, "Password updated successfully. You can now sign in."
 
 
 async def get_current_user(
