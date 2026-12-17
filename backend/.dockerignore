@@ -1,0 +1,15 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.env.*
+storage/temp/
+storage/outputs/
+storage/app.db
+storage/app.db-*
+.git/
+.gitignore
+.DS_Store
+*.log
