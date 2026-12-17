@@ -4,22 +4,25 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import logging
+import os
 from pathlib import Path
 import textwrap
 from typing import Coroutine, TypeVar
 from urllib.parse import quote
 
+from dotenv import load_dotenv
 import edge_tts
 from PIL import Image, ImageDraw, ImageFont
 import requests
 
 logger = logging.getLogger(__name__)
 
-POLLINATIONS_IMAGE_URL = "https://image.pollinations.ai/prompt/{prompt}"
+POLLINATIONS_IMAGE_URL = "https://gen.pollinations.ai/image/{prompt}"
 DEFAULT_VOICE = "en-US-AriaNeural"
 DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 720
 DEFAULT_TIMEOUT = 30
+_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 
 _T = TypeVar("_T")
 
@@ -122,6 +125,18 @@ def _create_fallback_image(
     image.save(output_path, format="PNG")
 
 
+def _get_pollinations_config() -> tuple[str, str]:
+    """Load environment variables and return (POLLINATIONS_API_KEY, POLLINATIONS_IMAGE_MODEL)."""
+    load_dotenv(dotenv_path=_ENV_PATH)
+    load_dotenv()
+
+    api_key = (os.getenv("POLLINATIONS_API_KEY") or "").strip()
+    if api_key == "your_key_here":
+        api_key = ""
+    image_model = (os.getenv("POLLINATIONS_IMAGE_MODEL") or "").strip()
+    return api_key, image_model
+
+
 def generate_scene_image(
     prompt: str,
     output_path: str,
@@ -131,8 +146,8 @@ def generate_scene_image(
 ) -> str:
     """Generate a scene image via Pollinations and save it as an RGB PNG.
 
-    Falls back to a clean generated PNG image if the remote request or image
-    decoding fails, logging a warning instead of raising.
+    Falls back to a clean generated PNG image if POLLINATIONS_API_KEY is missing
+    or if the remote request/image decoding fails, logging a warning instead of raising.
     """
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be a non-empty string.")
@@ -144,14 +159,28 @@ def generate_scene_image(
     dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
+    api_key, image_model = _get_pollinations_config()
+    if not api_key:
+        logger.warning(
+            "POLLINATIONS_API_KEY is missing; writing fallback image to '%s'.",
+            dest,
+        )
+        _create_fallback_image(prompt.strip(), dest, width=width, height=height)
+        return str(dest)
+
     encoded_prompt = quote(prompt.strip(), safe="")
-    url = (
-        f"{POLLINATIONS_IMAGE_URL.format(prompt=encoded_prompt)}"
-        f"?width={width}&height={height}&nologo=true"
-    )
+    url = POLLINATIONS_IMAGE_URL.format(prompt=encoded_prompt)
+    params: dict[str, object] = {
+        "width": width,
+        "height": height,
+        "nologo": "true",
+    }
+    if image_model:
+        params["model"] = image_model
+    headers = {"Authorization": f"Bearer {api_key}"}
 
     try:
-        response = requests.get(url, timeout=timeout)
+        response = requests.get(url, params=params, headers=headers, timeout=timeout)
         response.raise_for_status()
         with Image.open(BytesIO(response.content)) as img:
             img.load()

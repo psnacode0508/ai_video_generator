@@ -1,0 +1,304 @@
+"""FastAPI entry point for the AI Short-Video Generator backend."""
+
+from contextlib import asynccontextmanager
+import logging
+import os
+from pathlib import Path
+import sys
+import uuid
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from services.media_gen import DEFAULT_VOICE, generate_scene_assets  # noqa: E402
+from services.storyboard import MAX_SCENES, MIN_SCENES, generate_storyboard  # noqa: E402
+from services.video_compiler import compile_video  # noqa: E402
+
+load_dotenv(dotenv_path=BASE_DIR / ".env")
+load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+STORAGE_DIR = BASE_DIR / "storage"
+TEMP_DIR = STORAGE_DIR / "temp"
+OUTPUTS_DIR = STORAGE_DIR / "outputs"
+
+DEFAULT_ALLOWED_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+
+def _ensure_storage_dirs() -> None:
+    """Ensure temporary and output storage directories exist."""
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _get_allowed_origins() -> list[str]:
+    """Parse ALLOWED_ORIGINS env var combined with local Vite dev defaults."""
+    raw = (os.getenv("ALLOWED_ORIGINS") or "").strip()
+    if not raw:
+        return list(DEFAULT_ALLOWED_ORIGINS)
+
+    configured = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    origins = list(DEFAULT_ALLOWED_ORIGINS)
+    for origin in configured:
+        if origin not in origins:
+            origins.append(origin)
+    return origins
+
+
+class ScenePayload(BaseModel):
+    """Structured scene payload returned by storyboard and video endpoints."""
+
+    scene_number: int = Field(..., ge=1)
+    narration: str
+    visual_prompt: str
+
+
+class StoryboardRequest(BaseModel):
+    """Request body for generating a structured storyboard."""
+
+    topic: str
+    num_scenes: int = 3
+
+
+class StoryboardResponse(BaseModel):
+    """Response body containing generated storyboard scenes."""
+
+    scenes: list[ScenePayload]
+
+
+class GenerateVideoRequest(BaseModel):
+    """Request body for end-to-end short-video generation."""
+
+    topic: str | None = None
+    num_scenes: int = 3
+    voice: str = DEFAULT_VOICE
+    scenes: list[ScenePayload] | None = None
+
+
+class GenerateVideoResponse(BaseModel):
+    """Response body for a completed video generation job."""
+
+    job_id: str
+    video_url: str
+    scenes: list[ScenePayload]
+
+
+class VideoItem(BaseModel):
+    """Metadata for a compiled video available in the gallery."""
+
+    filename: str
+    url: str
+    size_bytes: int
+    created_at: float
+
+
+class VideoListResponse(BaseModel):
+    """Response body listing available compiled MP4 videos."""
+
+    videos: list[VideoItem]
+
+
+class HealthResponse(BaseModel):
+    """Health check response."""
+
+    status: str
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize required storage directories on application startup."""
+    _ensure_storage_dirs()
+    yield
+
+
+_ensure_storage_dirs()
+
+app = FastAPI(
+    title="AI Short-Video Generator API",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_get_allowed_origins(),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.mount("/outputs", StaticFiles(directory=str(OUTPUTS_DIR)), name="outputs")
+
+
+def _validate_num_scenes(num_scenes: int) -> None:
+    """Validate that num_scenes falls within supported bounds."""
+    if not (MIN_SCENES <= num_scenes <= MAX_SCENES):
+        raise HTTPException(
+            status_code=400,
+            detail=f"num_scenes must be between {MIN_SCENES} and {MAX_SCENES}.",
+        )
+
+
+def _validate_approved_scenes(scenes: list[ScenePayload]) -> list[dict]:
+    """Validate and normalize pre-approved scenes provided by the client."""
+    if not scenes:
+        raise HTTPException(
+            status_code=400,
+            detail="scenes must contain at least one scene when provided.",
+        )
+
+    normalized: list[dict] = []
+    for index, scene in enumerate(scenes, start=1):
+        narration = scene.narration.strip()
+        visual_prompt = scene.visual_prompt.strip()
+        if not narration:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Scene {index} narration must be a non-empty string.",
+            )
+        if not visual_prompt:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Scene {index} visual_prompt must be a non-empty string.",
+            )
+        normalized.append(
+            {
+                "scene_number": index,
+                "narration": narration,
+                "visual_prompt": visual_prompt,
+            }
+        )
+    return normalized
+
+
+def _handle_generation_error(stage: str, exc: Exception) -> HTTPException:
+    """Log the error internally and return a sanitized HTTPException."""
+    logger.exception("Error during %s", stage)
+    if isinstance(exc, ValueError) and "GEMINI_API_KEY" in str(exc):
+        return HTTPException(
+            status_code=500,
+            detail="Server configuration error: GEMINI_API_KEY is not configured.",
+        )
+    return HTTPException(
+        status_code=502,
+        detail=f"Failed during {stage}. Please try again.",
+    )
+
+
+@app.get("/health", response_model=HealthResponse)
+async def health_check() -> HealthResponse:
+    """Return service health status."""
+    return HealthResponse(status="ok")
+
+
+@app.post("/api/storyboard", response_model=StoryboardResponse)
+async def create_storyboard(request: StoryboardRequest) -> StoryboardResponse:
+    """Generate a structured video storyboard for the given topic."""
+    topic = request.topic.strip()
+    if not topic:
+        raise HTTPException(status_code=400, detail="topic must be a non-empty string.")
+    _validate_num_scenes(request.num_scenes)
+
+    try:
+        scenes = await run_in_threadpool(
+            generate_storyboard,
+            topic=topic,
+            num_scenes=request.num_scenes,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _handle_generation_error("storyboard generation", exc) from exc
+
+    return StoryboardResponse(
+        scenes=[ScenePayload.model_validate(scene) for scene in scenes]
+    )
+
+
+@app.post("/api/generate-video", response_model=GenerateVideoResponse)
+async def generate_video(request: GenerateVideoRequest) -> GenerateVideoResponse:
+    """Generate storyboard (if omitted), scene assets, and final compiled MP4."""
+    voice = request.voice.strip()
+    if not voice:
+        raise HTTPException(status_code=400, detail="voice must be a non-empty string.")
+
+    if request.scenes is not None:
+        scenes = _validate_approved_scenes(request.scenes)
+    else:
+        topic = (request.topic or "").strip()
+        if not topic:
+            raise HTTPException(
+                status_code=400,
+                detail="topic must be a non-empty string when scenes are not provided.",
+            )
+        _validate_num_scenes(request.num_scenes)
+        try:
+            scenes = await run_in_threadpool(
+                generate_storyboard,
+                topic=topic,
+                num_scenes=request.num_scenes,
+            )
+        except Exception as exc:
+            raise _handle_generation_error("storyboard generation", exc) from exc
+
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = TEMP_DIR / job_id
+    output_path = OUTPUTS_DIR / f"{job_id}.mp4"
+
+    try:
+        scenes_with_assets = await run_in_threadpool(
+            generate_scene_assets,
+            scenes=scenes,
+            job_dir=str(job_dir),
+            voice=voice,
+        )
+    except Exception as exc:
+        raise _handle_generation_error("scene media generation", exc) from exc
+
+    try:
+        await run_in_threadpool(
+            compile_video,
+            scenes_with_assets=scenes_with_assets,
+            output_path=str(output_path),
+        )
+    except Exception as exc:
+        raise _handle_generation_error("video compilation", exc) from exc
+
+    return GenerateVideoResponse(
+        job_id=job_id,
+        video_url=f"/outputs/{job_id}.mp4",
+        scenes=[ScenePayload.model_validate(scene) for scene in scenes],
+    )
+
+
+@app.get("/api/videos", response_model=VideoListResponse)
+async def list_videos() -> VideoListResponse:
+    """List available compiled MP4 videos in storage/outputs for the gallery."""
+    _ensure_storage_dirs()
+    mp4_files = sorted(
+        (path for path in OUTPUTS_DIR.iterdir() if path.is_file() and path.suffix.lower() == ".mp4"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    videos = [
+        VideoItem(
+            filename=path.name,
+            url=f"/outputs/{path.name}",
+            size_bytes=path.stat().st_size,
+            created_at=path.stat().st_mtime,
+        )
+        for path in mp4_files
+    ]
+    return VideoListResponse(videos=videos)
