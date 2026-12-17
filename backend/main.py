@@ -27,9 +27,7 @@ from services.auth import (  # noqa: E402
     delete_user_video,
     get_current_user,
     get_security_question,
-    get_video_for_owner,
     init_db,
-    list_user_videos,
     record_video,
     rename_user_video,
     reset_password_with_security_answer,
@@ -50,6 +48,7 @@ OUTPUTS_DIR = STORAGE_DIR / "outputs"
 DEFAULT_ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "https://frontend-six-mu-22.vercel.app",
 ]
 
 
@@ -472,7 +471,6 @@ async def reset_password(request: ResetPasswordRequest) -> ResetPasswordResponse
 @app.post("/api/storyboard", response_model=StoryboardResponse)
 async def create_storyboard(
     request: StoryboardRequest,
-    _current_user: dict = Depends(get_current_user),
 ) -> StoryboardResponse:
     """Generate a structured video storyboard for the given topic."""
     topic = request.topic.strip()
@@ -499,7 +497,6 @@ async def create_storyboard(
 @app.post("/api/generate-video", response_model=GenerateVideoResponse)
 async def generate_video(
     request: GenerateVideoRequest,
-    current_user: dict = Depends(get_current_user),
 ) -> GenerateVideoResponse:
     """Generate storyboard (if omitted), scene assets, and final compiled MP4."""
     voice = request.voice.strip()
@@ -560,7 +557,7 @@ async def generate_video(
     await run_in_threadpool(
         record_video,
         filename=output_path.name,
-        owner_id=current_user["id"],
+        owner_id=None,
         title=video_title,
     )
 
@@ -575,19 +572,10 @@ async def generate_video(
 async def rename_video(
     filename: str,
     request: RenameVideoRequest,
-    current_user: dict = Depends(get_current_user),
 ) -> RenameVideoResponse:
-    """Safely rename an existing compiled MP4 video owned by the current user."""
+    """Safely rename an existing compiled MP4 video inside storage/outputs."""
     _ensure_storage_dirs()
     source_path = _resolve_existing_output_file(filename)
-
-    owned_record = await run_in_threadpool(
-        get_video_for_owner,
-        filename=source_path.name,
-        owner_id=current_user["id"],
-    )
-    if owned_record is None:
-        raise HTTPException(status_code=404, detail=f"Video '{filename}' not found.")
 
     sanitized_stem = _sanitize_video_stem(request.new_name)
     if not sanitized_stem:
@@ -616,7 +604,7 @@ async def rename_video(
             rename_user_video,
             old_filename=source_path.name,
             new_filename=target_path.name,
-            owner_id=current_user["id"],
+            owner_id=None,
         )
 
     return RenameVideoResponse(
@@ -628,9 +616,8 @@ async def rename_video(
 @app.delete("/api/videos/{filename}", response_model=DeleteVideoResponse)
 async def delete_video(
     filename: str,
-    current_user: dict = Depends(get_current_user),
 ) -> DeleteVideoResponse:
-    """Delete a video record owned by the current user and remove its MP4 file."""
+    """Delete a compiled MP4 video record and remove its file from storage/outputs."""
     _ensure_storage_dirs()
     safe_name = _validate_safe_mp4_filename(filename)
 
@@ -639,16 +626,17 @@ async def delete_video(
     if target_path.parent != outputs_root:
         raise HTTPException(status_code=400, detail="Invalid video filename.")
 
-    deleted = await run_in_threadpool(
+    file_existed = target_path.is_file()
+    deleted_in_db = await run_in_threadpool(
         delete_user_video,
         filename=safe_name,
-        owner_id=current_user["id"],
+        owner_id=None,
     )
-    if not deleted:
+    if not deleted_in_db and not file_existed:
         raise HTTPException(status_code=404, detail=f"Video '{filename}' not found.")
 
     try:
-        if target_path.is_file():
+        if file_existed:
             target_path.unlink()
     except FileNotFoundError:
         pass
@@ -669,20 +657,18 @@ async def delete_video(
 
 
 @app.get("/api/videos", response_model=VideoListResponse)
-async def list_videos(
-    current_user: dict = Depends(get_current_user),
-) -> VideoListResponse:
-    """List available compiled MP4 videos owned by the current user."""
+async def list_videos() -> VideoListResponse:
+    """List available compiled MP4 videos in storage/outputs."""
     _ensure_storage_dirs()
-    records = await run_in_threadpool(list_user_videos, owner_id=current_user["id"])
-
-    existing_paths: list[Path] = []
-    for record in records:
-        path = OUTPUTS_DIR / record["filename"]
-        if path.is_file() and path.suffix.lower() == ".mp4":
-            existing_paths.append(path)
-
-    existing_paths.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    existing_paths = sorted(
+        (
+            path
+            for path in OUTPUTS_DIR.iterdir()
+            if path.is_file() and path.suffix.lower() == ".mp4"
+        ),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
 
     videos = [
         VideoItem(

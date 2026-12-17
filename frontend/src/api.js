@@ -48,7 +48,6 @@ export function resolveOutputUrl(path) {
 
 async function requestJson(endpoint, options = {}) {
   const {
-    skipAuth = false,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     headers: customHeaders = {},
     ...fetchOptions
@@ -58,13 +57,6 @@ async function requestJson(endpoint, options = {}) {
     "Content-Type": "application/json",
     ...customHeaders,
   };
-
-  if (!skipAuth) {
-    const token = getStoredToken();
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-  }
 
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -96,13 +88,6 @@ async function requestJson(endpoint, options = {}) {
     hasValidJson = payload !== null && typeof payload === "object";
   } catch {
     payload = null;
-  }
-
-  if (response.status === 401 && !skipAuth) {
-    clearStoredToken();
-    if (unauthorizedHandler) {
-      unauthorizedHandler();
-    }
   }
 
   if (!response.ok) {
@@ -238,10 +223,8 @@ export async function renameVideo(filename, newName) {
   });
 }
 
-export async function deleteVideo(filename, token) {
-  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+export async function deleteVideo(filename) {
   return requestJson(`/api/videos/${encodeURIComponent(filename)}`, {
     method: "DELETE",
-    headers,
   });
 }

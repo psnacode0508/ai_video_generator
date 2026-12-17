@@ -290,55 +290,112 @@ def get_user_by_id(user_id: int) -> dict | None:
     }
 
 
-def record_video(filename: str, owner_id: int, title: str = "") -> dict:
-    """Insert a newly generated video record owned by owner_id."""
+def _get_or_create_guest_user_id(conn: sqlite3.Connection) -> int:
+    """Return an existing user ID or create a local guest user for FK integrity."""
+    row = conn.execute(
+        "SELECT id FROM users WHERE username = ?",
+        ("guest",),
+    ).fetchone()
+    if row is not None:
+        return int(row["id"])
+
+    first_row = conn.execute(
+        "SELECT id FROM users ORDER BY id ASC LIMIT 1"
+    ).fetchone()
+    if first_row is not None:
+        return int(first_row["id"])
+
+    created_at = datetime.now(timezone.utc).isoformat()
+    cursor = conn.execute(
+        """
+        INSERT INTO users (username, password_hash, created_at)
+        VALUES (?, ?, ?)
+        """,
+        ("guest", "", created_at),
+    )
+    return int(cursor.lastrowid)
+
+
+def record_video(
+    filename: str,
+    owner_id: int | None = None,
+    title: str = "",
+) -> dict:
+    """Insert a newly generated video record, using a guest owner if omitted."""
     created_at = datetime.now(timezone.utc).isoformat()
     with _get_connection() as conn:
+        resolved_owner_id = (
+            owner_id
+            if owner_id is not None
+            else _get_or_create_guest_user_id(conn)
+        )
         cursor = conn.execute(
             """
             INSERT INTO videos (filename, owner_id, title, created_at)
             VALUES (?, ?, ?, ?)
             """,
-            (filename, owner_id, title, created_at),
+            (filename, resolved_owner_id, title, created_at),
         )
         video_id = int(cursor.lastrowid)
 
     return {
         "id": video_id,
         "filename": filename,
-        "owner_id": owner_id,
+        "owner_id": resolved_owner_id,
         "title": title,
         "created_at": created_at,
     }
 
 
-def list_user_videos(owner_id: int) -> list[dict]:
-    """Return all video records owned by owner_id, newest first."""
+def list_user_videos(owner_id: int | None = None) -> list[dict]:
+    """Return video records for owner_id, or all videos when owner_id is None."""
     with _get_connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT id, filename, owner_id, title, created_at
-            FROM videos
-            WHERE owner_id = ?
-            ORDER BY id DESC
-            """,
-            (owner_id,),
-        ).fetchall()
+        if owner_id is None:
+            rows = conn.execute(
+                """
+                SELECT id, filename, owner_id, title, created_at
+                FROM videos
+                ORDER BY id DESC
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, filename, owner_id, title, created_at
+                FROM videos
+                WHERE owner_id = ?
+                ORDER BY id DESC
+                """,
+                (owner_id,),
+            ).fetchall()
 
     return [dict(row) for row in rows]
 
 
-def get_video_for_owner(filename: str, owner_id: int) -> dict | None:
-    """Return the video record if filename is owned by owner_id."""
+def get_video_for_owner(
+    filename: str,
+    owner_id: int | None = None,
+) -> dict | None:
+    """Return the video record matching filename (and owner_id if specified)."""
     with _get_connection() as conn:
-        row = conn.execute(
-            """
-            SELECT id, filename, owner_id, title, created_at
-            FROM videos
-            WHERE filename = ? AND owner_id = ?
-            """,
-            (filename, owner_id),
-        ).fetchone()
+        if owner_id is None:
+            row = conn.execute(
+                """
+                SELECT id, filename, owner_id, title, created_at
+                FROM videos
+                WHERE filename = ?
+                """,
+                (filename,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT id, filename, owner_id, title, created_at
+                FROM videos
+                WHERE filename = ? AND owner_id = ?
+                """,
+                (filename, owner_id),
+            ).fetchone()
 
     return dict(row) if row is not None else None
 
@@ -353,30 +410,50 @@ def video_filename_exists(filename: str) -> bool:
     return row is not None
 
 
-def rename_user_video(old_filename: str, new_filename: str, owner_id: int) -> bool:
-    """Update a video's filename in SQLite for the owning user."""
+def rename_user_video(
+    old_filename: str,
+    new_filename: str,
+    owner_id: int | None = None,
+) -> bool:
+    """Update a video's filename in SQLite (scoped to owner_id if provided)."""
     with _get_connection() as conn:
-        cursor = conn.execute(
-            """
-            UPDATE videos
-            SET filename = ?
-            WHERE filename = ? AND owner_id = ?
-            """,
-            (new_filename, old_filename, owner_id),
-        )
+        if owner_id is None:
+            cursor = conn.execute(
+                """
+                UPDATE videos
+                SET filename = ?
+                WHERE filename = ?
+                """,
+                (new_filename, old_filename),
+            )
+        else:
+            cursor = conn.execute(
+                """
+                UPDATE videos
+                SET filename = ?
+                WHERE filename = ? AND owner_id = ?
+                """,
+                (new_filename, old_filename, owner_id),
+            )
         return cursor.rowcount > 0
 
 
-def delete_user_video(filename: str, owner_id: int) -> bool:
-    """Delete a video record owned by owner_id inside a transaction."""
+def delete_user_video(filename: str, owner_id: int | None = None) -> bool:
+    """Delete a video record inside a transaction (scoped to owner_id if provided)."""
     with _get_connection() as conn:
-        cursor = conn.execute(
-            """
-            DELETE FROM videos
-            WHERE filename = ? AND owner_id = ?
-            """,
-            (filename, owner_id),
-        )
+        if owner_id is None:
+            cursor = conn.execute(
+                "DELETE FROM videos WHERE filename = ?",
+                (filename,),
+            )
+        else:
+            cursor = conn.execute(
+                """
+                DELETE FROM videos
+                WHERE filename = ? AND owner_id = ?
+                """,
+                (filename, owner_id),
+            )
         return cursor.rowcount > 0
 
 
