@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 import uuid
 
@@ -85,6 +86,7 @@ class GenerateVideoRequest(BaseModel):
     num_scenes: int = 3
     voice: str = DEFAULT_VOICE
     scenes: list[ScenePayload] | None = None
+    title: str | None = None
 
 
 class GenerateVideoResponse(BaseModel):
@@ -93,6 +95,19 @@ class GenerateVideoResponse(BaseModel):
     job_id: str
     video_url: str
     scenes: list[ScenePayload]
+
+
+class RenameVideoRequest(BaseModel):
+    """Request body for renaming a compiled MP4 video."""
+
+    new_name: str
+
+
+class RenameVideoResponse(BaseModel):
+    """Response body after renaming a compiled MP4 video."""
+
+    filename: str
+    url: str
 
 
 class VideoItem(BaseModel):
@@ -183,6 +198,66 @@ def _validate_approved_scenes(scenes: list[ScenePayload]) -> list[dict]:
     return normalized
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _sanitize_video_stem(raw_name: str) -> str:
+    """Sanitize a user-provided video name into a safe filename stem."""
+    cleaned = raw_name.strip()
+    if cleaned.lower().endswith(".mp4"):
+        cleaned = cleaned[:-4]
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_-")
+    if not cleaned:
+        return ""
+    if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"{cleaned}_video"
+    return cleaned[:80]
+
+
+def _resolve_unique_output_path(stem: str) -> Path:
+    """Return a non-colliding .mp4 path inside OUTPUTS_DIR for the given stem."""
+    candidate = OUTPUTS_DIR / f"{stem}.mp4"
+    if not candidate.exists():
+        return candidate
+
+    counter = 2
+    while True:
+        numbered = OUTPUTS_DIR / f"{stem}_{counter}.mp4"
+        if not numbered.exists():
+            return numbered
+        counter += 1
+
+
+def _resolve_existing_output_file(filename: str) -> Path:
+    """Safely resolve an existing .mp4 file inside OUTPUTS_DIR."""
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or Path(filename).name != filename
+        or not filename.lower().endswith(".mp4")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid video filename.")
+
+    outputs_root = OUTPUTS_DIR.resolve()
+    target = (OUTPUTS_DIR / filename).resolve()
+    if target.parent != outputs_root or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Video '{filename}' not found.")
+    return target
+
+
 def _handle_generation_error(stage: str, exc: Exception) -> HTTPException:
     """Log the error internally and return a sanitized HTTPException."""
     logger.exception("Error during %s", stage)
@@ -255,7 +330,13 @@ async def generate_video(request: GenerateVideoRequest) -> GenerateVideoResponse
 
     job_id = uuid.uuid4().hex[:12]
     job_dir = TEMP_DIR / job_id
-    output_path = OUTPUTS_DIR / f"{job_id}.mp4"
+
+    _ensure_storage_dirs()
+    sanitized_stem = _sanitize_video_stem(request.title or "")
+    if sanitized_stem:
+        output_path = _resolve_unique_output_path(sanitized_stem)
+    else:
+        output_path = OUTPUTS_DIR / f"{job_id}.mp4"
 
     try:
         scenes_with_assets = await run_in_threadpool(
@@ -278,8 +359,42 @@ async def generate_video(request: GenerateVideoRequest) -> GenerateVideoResponse
 
     return GenerateVideoResponse(
         job_id=job_id,
-        video_url=f"/outputs/{job_id}.mp4",
+        video_url=f"/outputs/{output_path.name}",
         scenes=[ScenePayload.model_validate(scene) for scene in scenes],
+    )
+
+
+@app.patch("/api/videos/{filename}", response_model=RenameVideoResponse)
+async def rename_video(filename: str, request: RenameVideoRequest) -> RenameVideoResponse:
+    """Safely rename an existing compiled MP4 video inside storage/outputs."""
+    _ensure_storage_dirs()
+    source_path = _resolve_existing_output_file(filename)
+
+    sanitized_stem = _sanitize_video_stem(request.new_name)
+    if not sanitized_stem:
+        raise HTTPException(
+            status_code=400,
+            detail="new_name must contain at least one letter or number.",
+        )
+
+    target_filename = f"{sanitized_stem}.mp4"
+    outputs_root = OUTPUTS_DIR.resolve()
+    target_path = (OUTPUTS_DIR / target_filename).resolve()
+    if target_path.parent != outputs_root:
+        raise HTTPException(status_code=400, detail="Invalid target filename.")
+
+    if target_path.exists() and target_path != source_path:
+        raise HTTPException(
+            status_code=409,
+            detail=f"A video named '{target_filename}' already exists.",
+        )
+
+    if source_path.name != target_filename:
+        source_path.rename(target_path)
+
+    return RenameVideoResponse(
+        filename=target_path.name,
+        url=f"/outputs/{target_path.name}",
     )
 
 

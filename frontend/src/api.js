@@ -61,12 +61,16 @@ export async function generateStoryboard({ topic, numScenes }) {
   });
 }
 
-export async function generateVideo({ topic, numScenes, voice, scenes }) {
+export async function generateVideo({ topic, numScenes, voice, scenes, title }) {
   const body = {
     topic: topic || null,
     num_scenes: numScenes,
     voice,
   };
+
+  if (typeof title === "string" && title.trim()) {
+    body.title = title.trim();
+  }
 
   if (Array.isArray(scenes) && scenes.length > 0) {
     body.scenes = scenes;
@@ -80,4 +84,13 @@ export async function generateVideo({ topic, numScenes, voice, scenes }) {
 
 export async function fetchVideos() {
   return requestJson("/api/videos", { method: "GET" });
+}
+
+export async function renameVideo(filename, newName) {
+  return requestJson(`/api/videos/${encodeURIComponent(filename)}`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      new_name: newName,
+    }),
+  });
 }

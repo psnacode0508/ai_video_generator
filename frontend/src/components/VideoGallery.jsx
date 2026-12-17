@@ -1,4 +1,14 @@
-import { Download, Film, Play, RefreshCw } from "lucide-react";
+import { useState } from "react";
+import {
+  Check,
+  Download,
+  Film,
+  Loader2,
+  Pencil,
+  Play,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import { resolveOutputUrl } from "../api";
 
 function formatBytes(bytes) {
@@ -25,13 +35,45 @@ export function VideoGallery({
   isLoading,
   onRefresh,
   onSelectVideo,
+  onRenameVideo,
 }) {
+  const [editingFilename, setEditingFilename] = useState(null);
+  const [draftName, setDraftName] = useState("");
+  const [renamingFilename, setRenamingFilename] = useState(null);
+
+  const startEditing = (filename) => {
+    setEditingFilename(filename);
+    setDraftName(filename.replace(/\.mp4$/i, ""));
+  };
+
+  const cancelEditing = () => {
+    setEditingFilename(null);
+    setDraftName("");
+  };
+
+  const submitRename = async (oldFilename) => {
+    const trimmed = draftName.trim();
+    if (!trimmed) return;
+
+    setRenamingFilename(oldFilename);
+    try {
+      const ok = await onRenameVideo(oldFilename, trimmed);
+      if (ok) {
+        cancelEditing();
+      }
+    } finally {
+      setRenamingFilename(null);
+    }
+  };
+
   return (
-    <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 shadow-xl shadow-black/20">
-      <div className="mb-4 flex items-center justify-between border-b border-zinc-800 pb-3">
+    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900/70 dark:shadow-xl dark:shadow-black/20">
+      <div className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3 dark:border-zinc-800">
         <div>
-          <h2 className="text-base font-semibold text-zinc-100">Generated Videos</h2>
-          <p className="text-xs text-zinc-400">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
+            Generated Videos
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">
             {videos.length} {videos.length === 1 ? "video" : "videos"} available in outputs
           </p>
         </div>
@@ -40,7 +82,7 @@ export function VideoGallery({
           type="button"
           onClick={onRefresh}
           disabled={isLoading}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-white disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-200 hover:text-slate-900 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`} />
           Refresh
@@ -48,9 +90,9 @@ export function VideoGallery({
       </div>
 
       {videos.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-950/50 p-6 text-center">
-          <Film className="mx-auto mb-2 h-6 w-6 text-zinc-600" />
-          <p className="text-xs text-zinc-400">
+        <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-6 text-center dark:border-zinc-800 dark:bg-zinc-950/50">
+          <Film className="mx-auto mb-2 h-6 w-6 text-slate-400 dark:text-zinc-600" />
+          <p className="text-xs text-slate-500 dark:text-zinc-400">
             No rendered MP4 videos yet. Generate your first short video to see it here.
           </p>
         </div>
@@ -59,51 +101,114 @@ export function VideoGallery({
           {videos.map((video) => {
             const fullUrl = resolveOutputUrl(video.url);
             const isActive = activeVideoUrl === fullUrl;
+            const isEditing = editingFilename === video.filename;
+            const isRenaming = renamingFilename === video.filename;
 
             return (
               <li
                 key={video.filename}
-                className={`flex items-center justify-between gap-3 rounded-xl border p-3 transition ${
+                className={`rounded-xl border p-3 transition ${
                   isActive
-                    ? "border-indigo-500/60 bg-indigo-500/10"
-                    : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+                    ? "border-indigo-500/60 bg-indigo-50 dark:bg-indigo-500/10"
+                    : "border-slate-200 bg-slate-50/70 hover:border-slate-300 dark:border-zinc-800 dark:bg-zinc-950/60 dark:hover:border-zinc-700"
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => onSelectVideo(video)}
-                  className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                >
-                  <span
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
-                      isActive
-                        ? "bg-indigo-500 text-white"
-                        : "bg-zinc-800 text-zinc-300"
-                    }`}
+                {isEditing ? (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      submitRename(video.filename);
+                    }}
+                    className="flex items-center gap-2"
                   >
-                    <Play className="h-4 w-4 fill-current" />
-                  </span>
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-medium text-zinc-100">
-                      {video.filename}
-                    </p>
-                    <p className="text-[11px] text-zinc-400">
-                      {formatBytes(video.size_bytes)}
-                      {video.created_at ? ` · ${formatTimestamp(video.created_at)}` : ""}
-                    </p>
-                  </div>
-                </button>
+                    <input
+                      type="text"
+                      value={draftName}
+                      disabled={isRenaming}
+                      autoFocus
+                      onChange={(e) => setDraftName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          cancelEditing();
+                        }
+                      }}
+                      placeholder="New video name"
+                      aria-label={`Rename ${video.filename}`}
+                      className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isRenaming || !draftName.trim()}
+                      title="Save new name"
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white transition hover:bg-emerald-500 disabled:opacity-50 dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400"
+                    >
+                      {isRenaming ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Check className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={cancelEditing}
+                      disabled={isRenaming}
+                      title="Cancel rename"
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </form>
+                ) : (
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onSelectVideo(video)}
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                    >
+                      <span
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
+                          isActive
+                            ? "bg-indigo-600 text-white dark:bg-indigo-500"
+                            : "bg-slate-200 text-slate-700 dark:bg-zinc-800 dark:text-zinc-300"
+                        }`}
+                      >
+                        <Play className="h-4 w-4 fill-current" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium text-slate-900 dark:text-zinc-100">
+                          {video.filename}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                          {formatBytes(video.size_bytes)}
+                          {video.created_at
+                            ? ` · ${formatTimestamp(video.created_at)}`
+                            : ""}
+                        </p>
+                      </div>
+                    </button>
 
-                <a
-                  href={fullUrl}
-                  download={video.filename}
-                  target="_blank"
-                  rel="noreferrer"
-                  title={`Download ${video.filename}`}
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-700 bg-zinc-800/70 text-zinc-300 transition hover:bg-zinc-700 hover:text-white"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                </a>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => startEditing(video.filename)}
+                        title={`Rename ${video.filename}`}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-white"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <a
+                        href={fullUrl}
+                        download={video.filename}
+                        target="_blank"
+                        rel="noreferrer"
+                        title={`Download ${video.filename}`}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:border-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-white"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </a>
+                    </div>
+                  </div>
+                )}
               </li>
             );
           })}
