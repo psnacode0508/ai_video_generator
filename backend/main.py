@@ -9,7 +9,7 @@ import sys
 import uuid
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -19,9 +19,21 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from services.auth import (  # noqa: E402
+    UserAlreadyExistsError,
+    authenticate_user,
+    create_access_token,
+    create_user,
+    get_current_user,
+    get_video_for_owner,
+    init_db,
+    list_user_videos,
+    record_video,
+    rename_user_video,
+    video_filename_exists,
+)
 from services.media_gen import DEFAULT_VOICE, generate_scene_assets  # noqa: E402
 from services.storyboard import MAX_SCENES, MIN_SCENES, generate_storyboard  # noqa: E402
-from services.video_compiler import compile_video  # noqa: E402
 
 load_dotenv(dotenv_path=BASE_DIR / ".env")
 load_dotenv()
@@ -131,14 +143,39 @@ class HealthResponse(BaseModel):
     status: str
 
 
+class AuthRequest(BaseModel):
+    """Request body for user registration or login."""
+
+    username: str
+    password: str
+
+
+class UserOut(BaseModel):
+    """Public user metadata returned by auth endpoints."""
+
+    id: int
+    username: str
+    created_at: str
+
+
+class AuthResponse(BaseModel):
+    """JWT access token and user metadata returned on login/register."""
+
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize required storage directories on application startup."""
+    """Initialize required storage directories and SQLite DB on startup."""
     _ensure_storage_dirs()
+    init_db()
     yield
 
 
 _ensure_storage_dirs()
+init_db()
 
 app = FastAPI(
     title="AI Short-Video Generator API",
@@ -149,6 +186,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_get_allowed_origins(),
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -228,13 +266,13 @@ def _sanitize_video_stem(raw_name: str) -> str:
 def _resolve_unique_output_path(stem: str) -> Path:
     """Return a non-colliding .mp4 path inside OUTPUTS_DIR for the given stem."""
     candidate = OUTPUTS_DIR / f"{stem}.mp4"
-    if not candidate.exists():
+    if not candidate.exists() and not video_filename_exists(candidate.name):
         return candidate
 
     counter = 2
     while True:
         numbered = OUTPUTS_DIR / f"{stem}_{counter}.mp4"
-        if not numbered.exists():
+        if not numbered.exists() and not video_filename_exists(numbered.name):
             return numbered
         counter += 1
 
@@ -278,8 +316,52 @@ async def health_check() -> HealthResponse:
     return HealthResponse(status="ok")
 
 
+@app.post("/api/auth/register", response_model=AuthResponse)
+async def register(request: AuthRequest) -> AuthResponse:
+    """Register a new user and return an access token."""
+    username = request.username.strip()
+    if not username:
+        raise HTTPException(status_code=400, detail="Username must be a non-empty string.")
+    if not request.password:
+        raise HTTPException(status_code=400, detail="Password must be a non-empty string.")
+
+    try:
+        user = await run_in_threadpool(create_user, username=username, password=request.password)
+    except UserAlreadyExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    token = create_access_token(user_id=user["id"], username=user["username"])
+    return AuthResponse(access_token=token, user=UserOut(**user))
+
+
+@app.post("/api/auth/login", response_model=AuthResponse)
+async def login(request: AuthRequest) -> AuthResponse:
+    """Authenticate an existing user and return an access token."""
+    username = request.username.strip()
+    if not username or not request.password:
+        raise HTTPException(status_code=400, detail="Username and password are required.")
+
+    user = await run_in_threadpool(authenticate_user, username=username, password=request.password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    token = create_access_token(user_id=user["id"], username=user["username"])
+    return AuthResponse(access_token=token, user=UserOut(**user))
+
+
+@app.get("/api/auth/me", response_model=UserOut)
+async def get_me(current_user: dict = Depends(get_current_user)) -> UserOut:
+    """Return the currently authenticated user."""
+    return UserOut(**current_user)
+
+
 @app.post("/api/storyboard", response_model=StoryboardResponse)
-async def create_storyboard(request: StoryboardRequest) -> StoryboardResponse:
+async def create_storyboard(
+    request: StoryboardRequest,
+    _current_user: dict = Depends(get_current_user),
+) -> StoryboardResponse:
     """Generate a structured video storyboard for the given topic."""
     topic = request.topic.strip()
     if not topic:
@@ -303,7 +385,10 @@ async def create_storyboard(request: StoryboardRequest) -> StoryboardResponse:
 
 
 @app.post("/api/generate-video", response_model=GenerateVideoResponse)
-async def generate_video(request: GenerateVideoRequest) -> GenerateVideoResponse:
+async def generate_video(
+    request: GenerateVideoRequest,
+    current_user: dict = Depends(get_current_user),
+) -> GenerateVideoResponse:
     """Generate storyboard (if omitted), scene assets, and final compiled MP4."""
     voice = request.voice.strip()
     if not voice:
@@ -336,7 +421,7 @@ async def generate_video(request: GenerateVideoRequest) -> GenerateVideoResponse
     if sanitized_stem:
         output_path = _resolve_unique_output_path(sanitized_stem)
     else:
-        output_path = OUTPUTS_DIR / f"{job_id}.mp4"
+        output_path = _resolve_unique_output_path(job_id)
 
     try:
         scenes_with_assets = await run_in_threadpool(
@@ -349,6 +434,8 @@ async def generate_video(request: GenerateVideoRequest) -> GenerateVideoResponse
         raise _handle_generation_error("scene media generation", exc) from exc
 
     try:
+        from services.video_compiler import compile_video
+
         await run_in_threadpool(
             compile_video,
             scenes_with_assets=scenes_with_assets,
@@ -356,6 +443,14 @@ async def generate_video(request: GenerateVideoRequest) -> GenerateVideoResponse
         )
     except Exception as exc:
         raise _handle_generation_error("video compilation", exc) from exc
+
+    video_title = (request.title or request.topic or "").strip()
+    await run_in_threadpool(
+        record_video,
+        filename=output_path.name,
+        owner_id=current_user["id"],
+        title=video_title,
+    )
 
     return GenerateVideoResponse(
         job_id=job_id,
@@ -365,10 +460,22 @@ async def generate_video(request: GenerateVideoRequest) -> GenerateVideoResponse
 
 
 @app.patch("/api/videos/{filename}", response_model=RenameVideoResponse)
-async def rename_video(filename: str, request: RenameVideoRequest) -> RenameVideoResponse:
-    """Safely rename an existing compiled MP4 video inside storage/outputs."""
+async def rename_video(
+    filename: str,
+    request: RenameVideoRequest,
+    current_user: dict = Depends(get_current_user),
+) -> RenameVideoResponse:
+    """Safely rename an existing compiled MP4 video owned by the current user."""
     _ensure_storage_dirs()
     source_path = _resolve_existing_output_file(filename)
+
+    owned_record = await run_in_threadpool(
+        get_video_for_owner,
+        filename=source_path.name,
+        owner_id=current_user["id"],
+    )
+    if owned_record is None:
+        raise HTTPException(status_code=404, detail=f"Video '{filename}' not found.")
 
     sanitized_stem = _sanitize_video_stem(request.new_name)
     if not sanitized_stem:
@@ -383,7 +490,9 @@ async def rename_video(filename: str, request: RenameVideoRequest) -> RenameVide
     if target_path.parent != outputs_root:
         raise HTTPException(status_code=400, detail="Invalid target filename.")
 
-    if target_path.exists() and target_path != source_path:
+    if (target_path.exists() and target_path != source_path) or (
+        target_filename != source_path.name and video_filename_exists(target_filename)
+    ):
         raise HTTPException(
             status_code=409,
             detail=f"A video named '{target_filename}' already exists.",
@@ -391,6 +500,12 @@ async def rename_video(filename: str, request: RenameVideoRequest) -> RenameVide
 
     if source_path.name != target_filename:
         source_path.rename(target_path)
+        await run_in_threadpool(
+            rename_user_video,
+            old_filename=source_path.name,
+            new_filename=target_path.name,
+            owner_id=current_user["id"],
+        )
 
     return RenameVideoResponse(
         filename=target_path.name,
@@ -399,14 +514,21 @@ async def rename_video(filename: str, request: RenameVideoRequest) -> RenameVide
 
 
 @app.get("/api/videos", response_model=VideoListResponse)
-async def list_videos() -> VideoListResponse:
-    """List available compiled MP4 videos in storage/outputs for the gallery."""
+async def list_videos(
+    current_user: dict = Depends(get_current_user),
+) -> VideoListResponse:
+    """List available compiled MP4 videos owned by the current user."""
     _ensure_storage_dirs()
-    mp4_files = sorted(
-        (path for path in OUTPUTS_DIR.iterdir() if path.is_file() and path.suffix.lower() == ".mp4"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
+    records = await run_in_threadpool(list_user_videos, owner_id=current_user["id"])
+
+    existing_paths: list[Path] = []
+    for record in records:
+        path = OUTPUTS_DIR / record["filename"]
+        if path.is_file() and path.suffix.lower() == ".mp4":
+            existing_paths.append(path)
+
+    existing_paths.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+
     videos = [
         VideoItem(
             filename=path.name,
@@ -414,6 +536,6 @@ async def list_videos() -> VideoListResponse:
             size_bytes=path.stat().st_size,
             created_at=path.stat().st_mtime,
         )
-        for path in mp4_files
+        for path in existing_paths
     ]
     return VideoListResponse(videos=videos)
